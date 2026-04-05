@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-recorder.py – Hotkey-triggered bilingual audio recorder (openSUSE/KDE/X11).
+recorder.py – Hotkey-triggered audio recorder with forced language (pt/en).
 
 Controls:
     Ctrl+Shift+R  →  Start / Stop recording
+    Ctrl+Shift+L  →  Switch language between Portuguese and English
     Ctrl+C        →  Quit
 
 Requirements:
@@ -12,7 +13,9 @@ Requirements:
 """
 
 # ── 0. CUDA path fix ──────────────────────────────────────────────────────────
-import os, sys, threading
+import os
+import sys
+import threading
 
 def _setup_cuda():
     script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -24,7 +27,7 @@ def _setup_cuda():
     for lib_dir in ("lib", "lib64"):
         site_pkgs = os.path.join(venv_dir, lib_dir, "python3.13/site-packages")
         cublas = os.path.join(site_pkgs, "nvidia/cublas/lib")
-        cudnn  = os.path.join(site_pkgs, "nvidia/cudnn/lib")
+        cudnn = os.path.join(site_pkgs, "nvidia/cudnn/lib")
         if os.path.isdir(cublas):
             extra.append(cublas)
         if os.path.isdir(cudnn):
@@ -40,7 +43,6 @@ _setup_cuda()
 # ── 0.5 Forçar carga da libcublas ─────────────────────────────────────────────
 import ctypes
 def _force_load_cublas():
-    # Procura em todos os diretórios adicionados ao LD_LIBRARY_PATH
     for path in os.environ.get("LD_LIBRARY_PATH", "").split(":"):
         lib_path = os.path.join(path, "libcublas.so.12")
         if os.path.exists(lib_path):
@@ -60,28 +62,45 @@ import pyperclip
 from pynput import keyboard as kb
 from faster_whisper import WhisperModel
 
-
-# ── 2. Config ─────────────────────────────────────────────────────────────────
+# ── 2. Configurações globais ─────────────────────────────────────────────────
 SAMPLE_RATE = 16_000
-TRIGGER_VK  = 82     # tecla R (invariante ao Shift)
+TRIGGER_VK = 82       # tecla R
+LANG_VK = 76          # tecla L (código virtual)
 
-# ── 3. Whisper ────────────────────────────────────────────────────────────────
+# Controle do idioma atual (pt ou en)
+current_lang = "pt"
+lang_lock = threading.Lock()
+
+# ── 3. Whisper model (medium, GPU int8) ─────────────────────────────────────
 print("⏳  Carregando modelo Whisper medium (GPU int8) …")
 model = WhisperModel("medium", device="cuda", compute_type="int8")
 print("✅  Modelo carregado.\n")
 
-# ── 4. Beeps ──────────────────────────────────────────────────────────────────
+# ── 4. Beeps ────────────────────────────────────────────────────────────────
 def _beep(freq, dur=0.18, vol=0.35):
-    t    = np.linspace(0, dur, int(SAMPLE_RATE * dur), endpoint=False)
+    t = np.linspace(0, dur, int(SAMPLE_RATE * dur), endpoint=False)
     wave = (vol * np.sin(2 * np.pi * freq * t)).astype(np.float32)
-    fl   = int(SAMPLE_RATE * 0.03)
+    fl = int(SAMPLE_RATE * 0.03)
     wave[-fl:] *= np.linspace(1.0, 0.0, fl)
-    sd.play(wave, samplerate=SAMPLE_RATE); sd.wait()
+    sd.play(wave, samplerate=SAMPLE_RATE)
+    sd.wait()
 
-def play_start(): _beep(660, 0.12); _beep(880, 0.15)
-def play_stop():  _beep(880, 0.12); _beep(440, 0.20)
+def play_start():
+    _beep(660, 0.12)
+    _beep(880, 0.15)
 
-# ── 5. Recorder ───────────────────────────────────────────────────────────────
+def play_stop():
+    _beep(880, 0.12)
+    _beep(440, 0.20)
+
+def play_language_switch(new_lang):
+    # Inglês: bipe agudo; Português: bipe grave
+    if new_lang == "en":
+        _beep(1200, 0.10)
+    else:
+        _beep(400, 0.15)
+
+# ── 5. Gravador (recorder) ──────────────────────────────────────────────────
 class Recorder:
     def __init__(self):
         self._chunks = []
@@ -90,92 +109,130 @@ class Recorder:
         self._lock = threading.Lock()
 
     def _cb(self, indata, frames, t, status):
-        if status: print(f"[áudio] {status}", file=sys.stderr)
+        if status:
+            print(f"[áudio] {status}", file=sys.stderr)
         with self._lock:
             if self.recording:
                 self._chunks.append(indata.copy())
 
     def start(self):
-        if self.recording: return
+        if self.recording:
+            return
         with self._lock:
             self._chunks.clear()
             self.recording = True
         self._stream = sd.InputStream(
-            samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=self._cb)
+            samplerate=SAMPLE_RATE, channels=1, dtype="float32", callback=self._cb
+        )
         self._stream.start()
         print("🔴  Gravando …")
 
     def stop(self):
-        if not self.recording: return np.array([], dtype=np.float32)
-        with self._lock: self.recording = False
-        if self._stream:
-            self._stream.stop(); self._stream.close(); self._stream = None
+        if not self.recording:
+            return np.array([], dtype=np.float32)
         with self._lock:
-            if not self._chunks: return np.array([], dtype=np.float32)
+            self.recording = False
+        if self._stream:
+            self._stream.stop()
+            self._stream.close()
+            self._stream = None
+        with self._lock:
+            if not self._chunks:
+                return np.array([], dtype=np.float32)
             audio = np.concatenate(self._chunks, axis=0).flatten()
         print(f"⏹️   Parado. {len(audio)/SAMPLE_RATE:.1f}s capturados.")
         return audio
 
-# ── 6. Transcrição ────────────────────────────────────────────────────────────
-# ── 6. Transcrição ────────────────────────────────────────────────────────────
+# ── 6. Transcrição com idioma forçado ───────────────────────────────────────
 def transcribe(audio):
     if audio.size == 0:
         return ""
-    print("🧠  Transcrevendo (português/inglês, sem VAD) …")
-    segs, info = model.transcribe(
+    # Pega o idioma atual com lock
+    with lang_lock:
+        lang = current_lang
+    lang_name = "Português" if lang == "pt" else "English"
+    print(f"🧠  Transcrevendo em {lang_name} (tradução forçada) …")
+    segments, info = model.transcribe(
         audio,
         beam_size=5,
         task="transcribe",
-        language=None,
-        condition_on_previous_text=False,   # <--- NOVO: cada segmento é independente
-        initial_prompt="The audio switches between Portuguese and English. Transcribe each sentence exactly as spoken. Examples: 'Olá, tudo bem?' -> keep Portuguese; 'Hello, how are you?' -> keep English. Never translate."
+        language=lang,               # força o idioma de saída
+        condition_on_previous_text=False,
+        # Sem VAD (padrão)
     )
     texts = []
-    for s in segs:
-        tag = f"[{s.language}] " if getattr(s, "language", None) else ""
-        print(f"  {tag}{s.text.strip()}")
-        texts.append(s.text.strip())
-    print(f"\n📋  Idioma predominante no áudio: {info.language} ({info.language_probability:.0%})")
+    for seg in segments:
+        print(f"  {seg.text.strip()}")
+        texts.append(seg.text.strip())
+    print(f"\n📋  Idioma forçado: {lang_name}")
     return " ".join(texts)
 
-# ── 7. Hotkey listener ────────────────────────────────────────────────────────
-def _is_ctrl(k):  return k in (kb.Key.ctrl, kb.Key.ctrl_l, kb.Key.ctrl_r)
-def _is_shift(k): return k in (kb.Key.shift, kb.Key.shift_l, kb.Key.shift_r)
-def _is_r(k):     return isinstance(k, kb.KeyCode) and k.vk == TRIGGER_VK
+# ── 7. Hotkey listeners ─────────────────────────────────────────────────────
+def _is_ctrl(k):
+    return k in (kb.Key.ctrl, kb.Key.ctrl_l, kb.Key.ctrl_r)
 
-def start_hotkey_listener(trigger_event):
-    ctrl_held = shift_held = r_held = False
+def _is_shift(k):
+    return k in (kb.Key.shift, kb.Key.shift_l, kb.Key.shift_r)
+
+def _is_r(k):
+    return isinstance(k, kb.KeyCode) and k.vk == TRIGGER_VK
+
+def _is_l(k):
+    return isinstance(k, kb.KeyCode) and k.vk == LANG_VK
+
+def start_hotkey_listeners(trigger_event):
+    ctrl_held = shift_held = False
+    r_triggered = False   # para evitar múltiplos disparos
+    l_triggered = False
 
     def on_press(key):
-        nonlocal ctrl_held, shift_held, r_held
-        if _is_ctrl(key):   ctrl_held  = True
-        elif _is_shift(key): shift_held = True
-        elif _is_r(key):
-            if not r_held:
-                r_held = True
-                if ctrl_held and shift_held:
-                    trigger_event.set()
+        nonlocal ctrl_held, shift_held, r_triggered, l_triggered
+        if _is_ctrl(key):
+            ctrl_held = True
+        elif _is_shift(key):
+            shift_held = True
+        elif _is_r(key) and not r_triggered:
+            r_triggered = True
+            if ctrl_held and shift_held:
+                trigger_event.set()
+        elif _is_l(key) and not l_triggered:
+            l_triggered = True
+            if ctrl_held and shift_held:
+                # Alterna o idioma
+                with lang_lock:
+                    global current_lang
+                    current_lang = "en" if current_lang == "pt" else "pt"
+                    new_lang = current_lang
+                lang_name = "English" if new_lang == "en" else "Português"
+                print(f"\n🔁  Idioma alterado para: {lang_name}")
+                play_language_switch(new_lang)
 
     def on_release(key):
-        nonlocal ctrl_held, shift_held, r_held
-        if _is_ctrl(key):    ctrl_held  = False
-        elif _is_shift(key): shift_held = False
-        elif _is_r(key):     r_held     = False
+        nonlocal ctrl_held, shift_held, r_triggered, l_triggered
+        if _is_ctrl(key):
+            ctrl_held = False
+        elif _is_shift(key):
+            shift_held = False
+        elif _is_r(key):
+            r_triggered = False
+        elif _is_l(key):
+            l_triggered = False
 
-    lst = kb.Listener(on_press=on_press, on_release=on_release)
-    lst.daemon = True
-    lst.start()
-    return lst
+    listener = kb.Listener(on_press=on_press, on_release=on_release)
+    listener.daemon = True
+    listener.start()
+    return listener
 
-# ── 8. Main ───────────────────────────────────────────────────────────────────
+# ── 8. Main ─────────────────────────────────────────────────────────────────
 def main():
     recorder = Recorder()
-    trigger  = threading.Event()
+    trigger = threading.Event()
 
     print("⌨️   Hotkey: Ctrl+Shift+R  →  iniciar / parar gravação")
+    print("⌨️   Hotkey: Ctrl+Shift+L  →  alternar idioma (Português ↔ English)")
     print("⌨️   Sair:   Ctrl+C\n")
 
-    start_hotkey_listener(trigger)
+    start_hotkey_listeners(trigger)
 
     try:
         while True:
@@ -189,16 +246,19 @@ def main():
                 play_stop()
                 audio = recorder.stop()
                 if audio.size == 0:
-                    print("⚠️   Nenhum áudio capturado.\n"); continue
+                    print("⚠️   Nenhum áudio capturado.\n")
+                    continue
                 text = transcribe(audio)
                 if not text:
-                    print("⚠️   Transcrição vazia.\n"); continue
+                    print("⚠️   Transcrição vazia.\n")
+                    continue
                 pyperclip.copy(text)
                 print(f"\n✅  Copiado:\n{'-'*60}\n{text}\n{'-'*60}\n")
 
     except KeyboardInterrupt:
         print("\n👋  Encerrando …")
-        if recorder.recording: recorder.stop()
+        if recorder.recording:
+            recorder.stop()
         sys.exit(0)
 
 if __name__ == "__main__":
